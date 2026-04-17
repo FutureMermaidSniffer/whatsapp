@@ -22,7 +22,7 @@ const {
   createStatusSchema, updateStatusSchema,
   createNoteSchema,
 } = require('../validation/contacts.validation');
-const { connectSchema, testMessageSchema } = require('../validation/whatsapp.validation');
+const { connectSchema, updateAccountSchema, accountIdParamSchema, testMessageSchema } = require('../validation/whatsapp.validation');
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 
@@ -80,11 +80,13 @@ function createTenantRoutes(db) {
   router.put('/api/v1/:tenantSlug/statuses/:id', ...tenantAuth, validate(updateStatusSchema), contactsCtrl.updateStatus);
   router.delete('/api/v1/:tenantSlug/statuses/:id', ...tenantAuth, contactsCtrl.deleteStatus);
 
-  // ── WhatsApp Account ──────────────────────────────────────────────────────────
-  router.post('/api/v1/:tenantSlug/whatsapp/connect', ...tenantAuth, validate(connectSchema), whatsappCtrl.connect);
-  router.get('/api/v1/:tenantSlug/whatsapp/status', ...tenantAuth, whatsappCtrl.getStatus);
-  router.post('/api/v1/:tenantSlug/whatsapp/disconnect', ...tenantAuth, whatsappCtrl.disconnect);
-  router.post('/api/v1/:tenantSlug/whatsapp/test-message', ...tenantAuth, validate(testMessageSchema), whatsappCtrl.sendTestMessage);
+  // ── WhatsApp Accounts (multi-number) ────────────────────────────────────────
+  router.get('/api/v1/:tenantSlug/whatsapp', ...tenantAuth, whatsappCtrl.listAccounts);
+  router.post('/api/v1/:tenantSlug/whatsapp/connect', ...tenantAuth, checkPlanLimit(db, 'whatsapp_numbers'), validate(connectSchema), whatsappCtrl.connect);
+  router.get('/api/v1/:tenantSlug/whatsapp/:accountId/status', ...tenantAuth, validate(accountIdParamSchema), whatsappCtrl.getStatus);
+  router.patch('/api/v1/:tenantSlug/whatsapp/:accountId', ...tenantAuth, validate(updateAccountSchema), whatsappCtrl.updateAccount);
+  router.post('/api/v1/:tenantSlug/whatsapp/:accountId/disconnect', ...tenantAuth, validate(accountIdParamSchema), whatsappCtrl.disconnect);
+  router.post('/api/v1/:tenantSlug/whatsapp/:accountId/test-message', ...tenantAuth, validate(testMessageSchema), whatsappCtrl.sendTestMessage);
 
   // ── Templates ─────────────────────────────────────────────────────────────────
   router.get('/api/v1/:tenantSlug/templates', ...tenantAuth, templatesCtrl.listTemplates);

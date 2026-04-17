@@ -1,8 +1,10 @@
 /**
- * Tests for Step 7: WhatsApp Account Linking (Whapi.Cloud)
+ * Tests for WhatsApp Account Linking (Whapi.Cloud) — Multi-Number Support
  *
- * Covers: connect (mocked Whapi), status, disconnect, test-message,
- * webhook verification, event processing.
+ * Covers: list accounts, connect multiple numbers, status per account,
+ * update label, disconnect per account, test-message per account,
+ * webhook verification, webhook event routing by account ID,
+ * duplicate phone number rejection, plan limit enforcement.
  */
 const request = require('supertest');
 const nock = require('nock');
@@ -15,15 +17,17 @@ let tenantSlug;
 let tenantId;
 let tenantAdminToken;
 
-const CHANNEL_TOKEN = 'whapi-test-token-abc123xyz';
+const CHANNEL_TOKEN_1 = 'whapi-test-token-sales-001';
+const CHANNEL_TOKEN_2 = 'whapi-test-token-support-002';
 
-const mockHealthResponse = {
+const mockHealthSales = {
   status: 'active',
-  me: {
-    id: 'channel-id-001',
-    name: 'Test Business',
-    phone: '+15551234567',
-  },
+  me: { id: 'channel-sales-001', name: 'Sales Line', phone: '+15551111111' },
+};
+
+const mockHealthSupport = {
+  status: 'active',
+  me: { id: 'channel-support-002', name: 'Support Line', phone: '+15552222222' },
 };
 
 async function createTenant() {
@@ -35,7 +39,11 @@ async function createTenant() {
 
   const plan = (
     await db('plans')
-      .insert({ name: 'WA Plan', slug: 'wa-plan', features: JSON.stringify({ contacts: -1 }) })
+      .insert({
+        name: 'WA Plan',
+        slug: 'wa-plan',
+        features: JSON.stringify({ contacts: -1, whatsapp_numbers: 5 }),
+      })
       .returning('id')
   )[0];
 
@@ -58,6 +66,16 @@ async function createTenant() {
   });
 
   return tenant;
+}
+
+/** Helper: connect a number and return the account object */
+async function connectNumber(token, healthMock, label) {
+  nock('https://gate.whapi.cloud').get('/health').reply(200, healthMock);
+  const res = await request(app)
+    .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
+    .set('Authorization', `Bearer ${tenantAdminToken}`)
+    .send({ channelToken: token, label });
+  return res;
 }
 
 beforeAll(async () => {
@@ -118,49 +136,97 @@ describe('Webhook Verification', () => {
   });
 });
 
-// ── Connect ───────────────────────────────────────────────────────────────────
+// ── List Accounts ─────────────────────────────────────────────────────────────
 
-describe('WhatsApp Connect (Whapi)', () => {
-  test('should connect with a valid Whapi channel token', async () => {
-    nock('https://gate.whapi.cloud')
-      .get('/health')
-      .reply(200, mockHealthResponse);
+describe('GET /whatsapp — List accounts', () => {
+  test('should return empty list when no accounts connected', async () => {
+    const res = await request(app)
+      .get(`/api/v1/${tenantSlug}/whatsapp`)
+      .set('Authorization', `Bearer ${tenantAdminToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual([]);
+  });
+
+  test('should list all connected numbers for the tenant', async () => {
+    await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    await connectNumber(CHANNEL_TOKEN_2, mockHealthSupport, 'Support');
 
     const res = await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
+      .get(`/api/v1/${tenantSlug}/whatsapp`)
+      .set('Authorization', `Bearer ${tenantAdminToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(2);
+    expect(res.body.data[0].label).toBe('Sales');
+    expect(res.body.data[1].label).toBe('Support');
+    // Encrypted token must not be exposed
+    expect(res.body.data[0].channel_token_encrypted).toBeUndefined();
+  });
+});
+
+// ── Connect ───────────────────────────────────────────────────────────────────
+
+describe('WhatsApp Connect (Multi-Number)', () => {
+  test('should connect a first number with a valid Whapi channel token', async () => {
+    const res = await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
 
     expect(res.status).toBe(201);
-    expect(res.body.data.phone_number).toBe('+15551234567');
-    expect(res.body.data.display_name).toBe('Test Business');
-    expect(res.body.data.channel_id).toBe('channel-id-001');
+    expect(res.body.data.phone_number).toBe('+15551111111');
+    expect(res.body.data.display_name).toBe('Sales Line');
+    expect(res.body.data.label).toBe('Sales');
+    expect(res.body.data.channel_id).toBe('channel-sales-001');
     expect(res.body.data.channel_token_encrypted).toBeUndefined();
     expect(res.body.data.channel_token).toBeUndefined();
   });
 
+  test('should connect a second number for the same tenant', async () => {
+    await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    const res = await connectNumber(CHANNEL_TOKEN_2, mockHealthSupport, 'Support');
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.phone_number).toBe('+15552222222');
+    expect(res.body.data.label).toBe('Support');
+
+    // Verify both exist
+    const list = await request(app)
+      .get(`/api/v1/${tenantSlug}/whatsapp`)
+      .set('Authorization', `Bearer ${tenantAdminToken}`);
+    expect(list.body.data).toHaveLength(2);
+  });
+
+  test('should reject duplicate phone number across tenants', async () => {
+    await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+
+    // Try to connect the same phone number again
+    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthSales);
+    const res = await request(app)
+      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
+      .set('Authorization', `Bearer ${tenantAdminToken}`)
+      .send({ channelToken: 'different-token', label: 'Duplicate' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.message).toContain('already connected');
+  });
+
   test('should reject connect when channel is not yet paired (no me)', async () => {
-    nock('https://gate.whapi.cloud')
-      .get('/health')
-      .reply(200, { status: 'loading' });
+    nock('https://gate.whapi.cloud').get('/health').reply(200, { status: 'loading' });
 
     const res = await request(app)
       .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
       .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
+      .send({ channelToken: CHANNEL_TOKEN_1 });
 
     expect(res.status).toBe(400);
   });
 
   test('should reject connect with invalid token (API error)', async () => {
-    nock('https://gate.whapi.cloud')
-      .get('/health')
-      .reply(401, { message: 'Unauthorized' });
+    nock('https://gate.whapi.cloud').get('/health').reply(401, { message: 'Unauthorized' });
 
     const res = await request(app)
       .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
       .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: 'bad-token' });
+      .send({ channelToken: 'bad-token-xxxx' });
 
     expect(res.status).toBe(400);
   });
@@ -174,102 +240,120 @@ describe('WhatsApp Connect (Whapi)', () => {
     expect(res.status).toBe(400);
   });
 
-  test('should update existing connection (re-connect)', async () => {
-    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthResponse);
-    await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
+  test('should enforce plan limit for whatsapp_numbers', async () => {
+    // Update plan to allow only 1 number
+    const sub = await db('tenant_subscriptions').where({ tenant_id: tenantId }).first();
+    await db('plans').where({ id: sub.plan_id }).update({
+      features: JSON.stringify({ whatsapp_numbers: 1 }),
+    });
 
-    nock('https://gate.whapi.cloud')
-      .get('/health')
-      .reply(200, { status: 'active', me: { id: 'channel-id-002', name: 'Updated Business', phone: '+15559876543' } });
+    // First number succeeds
+    await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
 
+    // Second should be rejected
+    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthSupport);
     const res = await request(app)
       .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
       .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: 'new-token-xyz' });
+      .send({ channelToken: CHANNEL_TOKEN_2, label: 'Support' });
 
-    expect(res.status).toBe(201);
-    expect(res.body.data.display_name).toBe('Updated Business');
+    expect(res.status).toBe(429);
   });
 });
 
 // ── Status ────────────────────────────────────────────────────────────────────
 
-describe('WhatsApp Status', () => {
-  test('should return not connected when no account', async () => {
-    const res = await request(app)
-      .get(`/api/v1/${tenantSlug}/whatsapp/status`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`);
+describe('WhatsApp Status (per account)', () => {
+  test('should return live status for a specific account', async () => {
+    const connectRes = await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    const accountId = connectRes.body.data.id;
 
-    expect(res.status).toBe(200);
-    expect(res.body.data.connected).toBe(false);
-  });
-
-  test('should return connected status with live verification', async () => {
-    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthResponse);
-    await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
-
-    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthResponse);
+    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthSales);
 
     const res = await request(app)
-      .get(`/api/v1/${tenantSlug}/whatsapp/status`)
+      .get(`/api/v1/${tenantSlug}/whatsapp/${accountId}/status`)
       .set('Authorization', `Bearer ${tenantAdminToken}`);
 
     expect(res.status).toBe(200);
     expect(res.body.data.connected).toBe(true);
-    expect(res.body.data.account.phone_number).toBe('+15551234567');
+    expect(res.body.data.account.phone_number).toBe('+15551111111');
     expect(res.body.data.account.channel_token).toBeUndefined();
   });
 
   test('should report error status when Whapi unreachable', async () => {
-    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthResponse);
-    await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
+    const connectRes = await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    const accountId = connectRes.body.data.id;
 
     nock('https://gate.whapi.cloud').get('/health').reply(500, { message: 'Server error' });
 
     const res = await request(app)
-      .get(`/api/v1/${tenantSlug}/whatsapp/status`)
+      .get(`/api/v1/${tenantSlug}/whatsapp/${accountId}/status`)
       .set('Authorization', `Bearer ${tenantAdminToken}`);
 
     expect(res.status).toBe(200);
     expect(res.body.data.connected).toBe(true);
     expect(res.body.data.liveStatus).toBe('error');
   });
+
+  test('should return 404 for non-existent account ID', async () => {
+    const res = await request(app)
+      .get(`/api/v1/${tenantSlug}/whatsapp/00000000-0000-0000-0000-000000000099/status`)
+      .set('Authorization', `Bearer ${tenantAdminToken}`);
+
+    expect(res.status).toBe(404);
+  });
+});
+
+// ── Update (label) ────────────────────────────────────────────────────────────
+
+describe('PATCH /whatsapp/:accountId — Update label', () => {
+  test('should update the label of a connected number', async () => {
+    const connectRes = await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    const accountId = connectRes.body.data.id;
+
+    const res = await request(app)
+      .patch(`/api/v1/${tenantSlug}/whatsapp/${accountId}`)
+      .set('Authorization', `Bearer ${tenantAdminToken}`)
+      .send({ label: 'Outbound Sales' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.label).toBe('Outbound Sales');
+  });
+
+  test('should return 404 for non-existent account', async () => {
+    const res = await request(app)
+      .patch(`/api/v1/${tenantSlug}/whatsapp/00000000-0000-0000-0000-000000000099`)
+      .set('Authorization', `Bearer ${tenantAdminToken}`)
+      .send({ label: 'Nope' });
+
+    expect(res.status).toBe(404);
+  });
 });
 
 // ── Disconnect ────────────────────────────────────────────────────────────────
 
-describe('WhatsApp Disconnect', () => {
-  test('should disconnect a connected channel', async () => {
-    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthResponse);
-    await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
+describe('WhatsApp Disconnect (per account)', () => {
+  test('should disconnect a specific number leaving others intact', async () => {
+    const salesRes = await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    await connectNumber(CHANNEL_TOKEN_2, mockHealthSupport, 'Support');
+    const salesId = salesRes.body.data.id;
 
     const res = await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/disconnect`)
+      .post(`/api/v1/${tenantSlug}/whatsapp/${salesId}/disconnect`)
       .set('Authorization', `Bearer ${tenantAdminToken}`);
 
     expect(res.status).toBe(200);
 
-    const status = await request(app)
-      .get(`/api/v1/${tenantSlug}/whatsapp/status`)
+    const list = await request(app)
+      .get(`/api/v1/${tenantSlug}/whatsapp`)
       .set('Authorization', `Bearer ${tenantAdminToken}`);
-    expect(status.body.data.connected).toBe(false);
+    expect(list.body.data).toHaveLength(1);
+    expect(list.body.data[0].label).toBe('Support');
   });
 
   test('should return 404 when disconnecting non-existent account', async () => {
     const res = await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/disconnect`)
+      .post(`/api/v1/${tenantSlug}/whatsapp/00000000-0000-0000-0000-000000000099/disconnect`)
       .set('Authorization', `Bearer ${tenantAdminToken}`);
 
     expect(res.status).toBe(404);
@@ -278,39 +362,34 @@ describe('WhatsApp Disconnect', () => {
 
 // ── Test Message ──────────────────────────────────────────────────────────────
 
-describe('WhatsApp Test Message', () => {
+describe('WhatsApp Test Message (per account)', () => {
+  let salesAccountId;
+
   beforeEach(async () => {
-    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthResponse);
-    await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
+    const res = await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    salesAccountId = res.body.data.id;
   });
 
-  test('should send a test text message via Whapi', async () => {
+  test('should send a test message via a specific account', async () => {
     nock('https://gate.whapi.cloud')
       .post('/messages/text')
       .reply(200, { sent: true, message: { id: 'wamid.test123' } });
 
     const res = await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/test-message`)
+      .post(`/api/v1/${tenantSlug}/whatsapp/${salesAccountId}/test-message`)
       .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ phone: '+15551234567' });
+      .send({ phone: '+15559876543' });
 
     expect(res.status).toBe(200);
     expect(res.body.data.messageId).toBe('wamid.test123');
     expect(res.body.data.status).toBe('sent');
   });
 
-  test('should return 404 for test message with no account', async () => {
-    await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/disconnect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`);
-
+  test('should return 404 for test message with non-existent account', async () => {
     const res = await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/test-message`)
+      .post(`/api/v1/${tenantSlug}/whatsapp/00000000-0000-0000-0000-000000000099/test-message`)
       .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ phone: '+15551234567' });
+      .send({ phone: '+15559876543' });
 
     expect(res.status).toBe(404);
   });
@@ -318,11 +397,10 @@ describe('WhatsApp Test Message', () => {
 
 // ── Webhook Event Reception ───────────────────────────────────────────────────
 
-describe('Webhook Event Reception', () => {
+describe('Webhook Event Reception (routed by account ID)', () => {
   test('should accept Whapi webhook events and return 200 immediately', async () => {
     const payload = {
       event: { type: 'messages', event: 'post' },
-      instanceData: { idInstance: 'channel-id-001' },
       messages: [
         {
           id: 'wamid.incoming001',
@@ -341,12 +419,9 @@ describe('Webhook Event Reception', () => {
     expect(res.status).toBe(200);
   });
 
-  test('should log webhook events to webhook_logs when tid provided', async () => {
-    nock('https://gate.whapi.cloud').get('/health').reply(200, mockHealthResponse);
-    await request(app)
-      .post(`/api/v1/${tenantSlug}/whatsapp/connect`)
-      .set('Authorization', `Bearer ${tenantAdminToken}`)
-      .send({ channelToken: CHANNEL_TOKEN });
+  test('should log webhook events with resolved account ID', async () => {
+    const connectRes = await connectNumber(CHANNEL_TOKEN_1, mockHealthSales, 'Sales');
+    const accountId = connectRes.body.data.id;
 
     const payload = {
       event: { type: 'messages', event: 'post' },
@@ -354,13 +429,14 @@ describe('Webhook Event Reception', () => {
     };
 
     await request(app)
-      .post(`/webhooks/whatsapp?tid=${tenantId}`)
+      .post(`/webhooks/whatsapp?aid=${accountId}`)
       .send(payload);
 
     await new Promise((r) => setTimeout(r, 150));
 
-    const logs = await db('webhook_logs').where({ tenant_id: tenantId });
+    const logs = await db('webhook_logs').where({ whatsapp_account_id: accountId });
     expect(logs.length).toBeGreaterThanOrEqual(1);
     expect(logs[0].event_type).toBe('messages');
+    expect(logs[0].tenant_id).toBe(tenantId);
   });
 });

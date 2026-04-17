@@ -19,12 +19,12 @@ async function whapiRequest(method, path, channelToken, data = null) {
 
 /**
  * Register our webhook URL with the Whapi channel.
- * Called after connect so the channel sends events to us.
+ * The webhook URL embeds the account ID so we can route incoming events.
  */
-async function registerWebhook(channelToken, tenantId) {
+async function registerWebhook(channelToken, accountId) {
   if (!config.APP_URL) return; // skip in test if APP_URL not set
 
-  const webhookUrl = `${config.APP_URL}/webhooks/whatsapp?tid=${tenantId}`;
+  const webhookUrl = `${config.APP_URL}/webhooks/whatsapp?aid=${accountId}`;
   try {
     await whapiRequest('PATCH', '/settings', channelToken, {
       webhooks: [
@@ -42,10 +42,20 @@ async function registerWebhook(channelToken, tenantId) {
   }
 }
 
+// ── Multi-account management ───────────────────────────────────────────────────
+
 /**
- * Connect a Whapi channel by validating the token via GET /health.
+ * List all WhatsApp accounts for a tenant.
  */
-async function connect(db, tenantId, { channelToken }) {
+async function listAccounts(db, tenantId) {
+  return waData.listByTenantId(db, tenantId);
+}
+
+/**
+ * Connect a new Whapi channel by validating the token via GET /health.
+ * Creates a new account row (multiple numbers per tenant are allowed).
+ */
+async function connect(db, tenantId, { channelToken, label }) {
   let channelId, phoneNumber, displayName;
 
   try {
@@ -65,27 +75,36 @@ async function connect(db, tenantId, { channelToken }) {
     throw new ValidationError(`Whapi channel validation failed: ${msg}`);
   }
 
-  const account = await waData.upsert(db, tenantId, {
+  // Check if this phone number is already connected by any tenant
+  if (phoneNumber) {
+    const existing = await waData.findByPhoneNumber(db, phoneNumber);
+    if (existing) {
+      throw new ValidationError(`Phone number ${phoneNumber} is already connected to another account`);
+    }
+  }
+
+  const account = await waData.create(db, tenantId, {
     channelToken,
     channelId,
     phoneNumber,
     displayName,
+    label: label || null,
     status: 'active',
   });
 
   // Register webhook asynchronously (non-blocking)
-  registerWebhook(channelToken, tenantId).catch(() => {});
+  registerWebhook(channelToken, account.id).catch(() => {});
 
   const { channel_token_encrypted: _enc, ...safe } = account;
   return safe;
 }
 
 /**
- * Get current channel status — re-verifies with Whapi live.
+ * Get live status for a specific account.
  */
-async function getStatus(db, tenantId) {
-  const account = await waData.findByTenantIdDecrypted(db, tenantId);
-  if (!account) return { connected: false };
+async function getStatus(db, tenantId, accountId) {
+  const account = await waData.findByIdDecrypted(db, accountId, tenantId);
+  if (!account) throw new NotFoundError('WhatsApp account');
 
   let liveStatus = 'unknown';
   let channelInfo = null;
@@ -94,10 +113,10 @@ async function getStatus(db, tenantId) {
     const health = await whapiRequest('GET', '/health', account.channel_token);
     liveStatus = health.status || 'active';
     channelInfo = health.me || null;
-    await waData.updateStatus(db, tenantId, 'active');
+    await waData.updateStatus(db, accountId, 'active');
   } catch {
     liveStatus = 'error';
-    await waData.updateStatus(db, tenantId, 'error', 'Failed to verify with Whapi API');
+    await waData.updateStatus(db, accountId, 'error', 'Failed to verify with Whapi API');
   }
 
   const { channel_token: _t, channel_token_encrypted: _enc, ...safe } = account;
@@ -105,20 +124,31 @@ async function getStatus(db, tenantId) {
 }
 
 /**
- * Disconnect — removes the stored channel credentials.
+ * Update label for a specific account.
  */
-async function disconnect(db, tenantId) {
-  const account = await waData.findByTenantId(db, tenantId);
+async function updateAccount(db, tenantId, accountId, { label }) {
+  const account = await waData.findById(db, accountId, tenantId);
   if (!account) throw new NotFoundError('WhatsApp account');
-  await waData.remove(db, tenantId);
+
+  const updated = await waData.update(db, accountId, tenantId, { label });
+  const { channel_token_encrypted: _enc, ...safe } = updated;
+  return safe;
 }
 
 /**
- * Send a test text message via Whapi.
- * (No template approval needed — can send any text.)
+ * Disconnect a specific account — removes stored credentials.
  */
-async function sendTestMessage(db, tenantId, toPhone) {
-  const account = await waData.findByTenantIdDecrypted(db, tenantId);
+async function disconnect(db, tenantId, accountId) {
+  const account = await waData.findById(db, accountId, tenantId);
+  if (!account) throw new NotFoundError('WhatsApp account');
+  await waData.remove(db, accountId, tenantId);
+}
+
+/**
+ * Send a test text message via a specific account.
+ */
+async function sendTestMessage(db, tenantId, accountId, toPhone) {
+  const account = await waData.findByIdDecrypted(db, accountId, tenantId);
   if (!account) throw new NotFoundError('WhatsApp account');
 
   try {
@@ -135,11 +165,11 @@ async function sendTestMessage(db, tenantId, toPhone) {
 }
 
 /**
- * Send a message on behalf of a tenant (used by messaging service and campaigns).
- * Supports: text, image, video, document, audio, location, interactive, poll.
+ * Send a message via a specific account (used by messaging service and campaigns).
+ * Supports: text, image, video, document, audio, interactive, poll.
  */
-async function sendMessage(db, tenantId, { to, type = 'text', body, mediaUrl, caption, mediaType, interactive, poll }) {
-  const account = await waData.findByTenantIdDecrypted(db, tenantId);
+async function sendMessage(db, tenantId, accountId, { to, type = 'text', body, mediaUrl, caption, mediaType, interactive, poll }) {
+  const account = await waData.findByIdDecrypted(db, accountId, tenantId);
   if (!account) throw new NotFoundError('WhatsApp account');
   if (account.status !== 'active') throw new ValidationError('WhatsApp channel is not active');
 
@@ -189,34 +219,42 @@ async function sendMessage(db, tenantId, { to, type = 'text', body, mediaUrl, ca
 
 /**
  * Process incoming Whapi webhook events.
- * Webhook URL format: /webhooks/whatsapp?tid=<tenantId>
+ * Webhook URL format: /webhooks/whatsapp?aid=<accountId>
+ * Resolves tenant from the account record.
  */
-async function processWebhookEvent(db, tenantId, body) {
+async function processWebhookEvent(db, accountId, body) {
   const eventType = body?.event?.type || 'unknown';
 
-  await waData.createWebhookLog(db, tenantId, eventType, body, 'received');
+  // Look up the account to resolve the tenant
+  let tenantId = null;
+  if (accountId) {
+    const account = await waData.findByIdGlobal(db, accountId);
+    if (account) tenantId = account.tenant_id;
+  }
+
+  await waData.createWebhookLog(db, tenantId, accountId, eventType, body, 'received');
 
   // Handle incoming messages
   if (body.messages) {
     for (const message of body.messages) {
-      await handleIncomingMessage(db, tenantId, message);
+      await handleIncomingMessage(db, tenantId, accountId, message);
     }
   }
 
   // Handle status updates (delivered, read, failed)
   if (body.statuses) {
     for (const status of body.statuses) {
-      await handleStatusUpdate(db, tenantId, status);
+      await handleStatusUpdate(db, tenantId, accountId, status);
     }
   }
 }
 
-async function handleStatusUpdate(_db, _tenantId, _status) {
-  // Placeholder: will update message delivery status when conversations table exists (Step 9)
+async function handleStatusUpdate(_db, _tenantId, _accountId, _status) {
+  // Placeholder: will update message delivery status when conversations table exists
 }
 
-async function handleIncomingMessage(_db, _tenantId, _message) {
-  // Placeholder: will create/update conversations when conversations table exists (Step 9)
+async function handleIncomingMessage(_db, _tenantId, _accountId, _message) {
+  // Placeholder: will create/update conversations when conversations table exists
 }
 
-module.exports = { connect, getStatus, disconnect, sendTestMessage, sendMessage, processWebhookEvent };
+module.exports = { listAccounts, connect, getStatus, updateAccount, disconnect, sendTestMessage, sendMessage, processWebhookEvent };

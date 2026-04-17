@@ -6,6 +6,19 @@ const whatsappService = require('../services/whatsapp.service');
 
 // ── Tenant-scoped WhatsApp endpoints ─────────────────────────────────────────
 
+/**
+ * GET /api/v1/:tenantSlug/whatsapp — List all connected numbers.
+ */
+async function listAccounts(req, res, next) {
+  try {
+    const accounts = await whatsappService.listAccounts(req.db, req.tenant.id);
+    res.json({ success: true, data: accounts });
+  } catch (err) { next(err); }
+}
+
+/**
+ * POST /api/v1/:tenantSlug/whatsapp/connect — Connect a new number.
+ */
 async function connect(req, res, next) {
   try {
     const account = await whatsappService.connect(req.db, req.tenant.id, req.body);
@@ -13,23 +26,42 @@ async function connect(req, res, next) {
   } catch (err) { next(err); }
 }
 
+/**
+ * GET /api/v1/:tenantSlug/whatsapp/:accountId/status — Live status for one number.
+ */
 async function getStatus(req, res, next) {
   try {
-    const status = await whatsappService.getStatus(req.db, req.tenant.id);
+    const status = await whatsappService.getStatus(req.db, req.tenant.id, req.params.accountId);
     res.json({ success: true, data: status });
   } catch (err) { next(err); }
 }
 
+/**
+ * PATCH /api/v1/:tenantSlug/whatsapp/:accountId — Update label.
+ */
+async function updateAccount(req, res, next) {
+  try {
+    const account = await whatsappService.updateAccount(req.db, req.tenant.id, req.params.accountId, req.body);
+    res.json({ success: true, data: account });
+  } catch (err) { next(err); }
+}
+
+/**
+ * POST /api/v1/:tenantSlug/whatsapp/:accountId/disconnect — Disconnect one number.
+ */
 async function disconnect(req, res, next) {
   try {
-    await whatsappService.disconnect(req.db, req.tenant.id);
+    await whatsappService.disconnect(req.db, req.tenant.id, req.params.accountId);
     res.json({ success: true, message: 'WhatsApp channel disconnected' });
   } catch (err) { next(err); }
 }
 
+/**
+ * POST /api/v1/:tenantSlug/whatsapp/:accountId/test-message — Send test message via one number.
+ */
 async function sendTestMessage(req, res, next) {
   try {
-    const result = await whatsappService.sendTestMessage(req.db, req.tenant.id, req.body.phone);
+    const result = await whatsappService.sendTestMessage(req.db, req.tenant.id, req.params.accountId, req.body.phone);
     res.json({ success: true, data: result });
   } catch (err) { next(err); }
 }
@@ -52,8 +84,9 @@ function verifyWebhook(req, res) {
 }
 
 /**
- * POST /webhooks/whatsapp?tid=<tenantId> — Receive Whapi events.
- * Tenant is identified via the `tid` query param embedded when we registered the webhook.
+ * POST /webhooks/whatsapp?aid=<accountId> — Receive Whapi events.
+ * Account is identified via the `aid` query param embedded when we registered the webhook.
+ * The tenant is resolved from the account record in the DB.
  */
 async function receiveWebhook(req, res, next) {
   try {
@@ -72,12 +105,12 @@ async function receiveWebhook(req, res, next) {
     // Respond immediately
     res.sendStatus(200);
 
-    // Route to tenant by tid query param
-    const tenantId = req.query.tid || null;
+    // Route to tenant by account ID query param
+    const accountId = req.query.aid || null;
     if (req.db && Object.keys(req.body).length > 0) {
-      whatsappService.processWebhookEvent(req.db, tenantId, req.body).catch(() => {});
+      whatsappService.processWebhookEvent(req.db, accountId, req.body).catch(() => {});
     }
   } catch (err) { next(err); }
 }
 
-module.exports = { connect, getStatus, disconnect, sendTestMessage, verifyWebhook, receiveWebhook };
+module.exports = { listAccounts, connect, getStatus, updateAccount, disconnect, sendTestMessage, verifyWebhook, receiveWebhook };

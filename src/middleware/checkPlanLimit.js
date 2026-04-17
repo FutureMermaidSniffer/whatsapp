@@ -37,6 +37,10 @@ function getCountFunctions(db) {
         .count('* as count');
       return parseInt(count, 10);
     },
+    whatsapp_numbers: async (tenantId) => {
+      const [{ count }] = await db('whatsapp_accounts').where({ tenant_id: tenantId }).count('* as count');
+      return parseInt(count, 10);
+    },
     conversations: async (tenantId) => {
       const [{ count }] = await db('conversations').where({ tenant_id: tenantId }).count('* as count');
       return parseInt(count, 10);

@@ -100,9 +100,10 @@ function tenantsData(db) {
         .first();
 
       // Get usage counts
-      const [contactCount, userCount] = await Promise.all([
+      const [contactCount, userCount, waAccountCount] = await Promise.all([
         db('contacts').where({ tenant_id: id }).count('* as count').first().catch(() => ({ count: 0 })),
         db('users').where({ tenant_id: id, status: 'active' }).count('* as count').first(),
+        db('whatsapp_accounts').where({ tenant_id: id }).count('* as count').first().catch(() => ({ count: 0 })),
       ]);
 
       return {
@@ -111,6 +112,7 @@ function tenantsData(db) {
         usage: {
           contacts: parseInt(contactCount?.count || 0, 10),
           staff_members: parseInt(userCount?.count || 0, 10),
+          whatsapp_numbers: parseInt(waAccountCount?.count || 0, 10),
         },
       };
     },

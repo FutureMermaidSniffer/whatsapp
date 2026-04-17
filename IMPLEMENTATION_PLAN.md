@@ -85,7 +85,7 @@ audit_logs (id UUID PK, user_id FK, tenant_id FK NULL, action, entity_type, enti
 ### Plans & Subscriptions (Admin-Assigned, No Billing)
 ```sql
 plans (id UUID PK, name, slug UNIQUE, description, is_free BOOLEAN, is_active BOOLEAN, sort_order INT, features JSONB, created_at, updated_at)
--- features JSONB example: {"contacts": 1000, "campaigns": 20, "template_bots": 5, "message_bots": 10, "ai_prompts": 50, "canned_replies": 100, "staff_members": 10, "conversations": -1, "bot_flows": 5}
+-- features JSONB example: {"contacts": 1000, "campaigns": 20, "template_bots": 5, "message_bots": 10, "ai_prompts": 50, "canned_replies": 100, "staff_members": 10, "conversations": -1, "bot_flows": 5, "whatsapp_numbers": 3}
 -- -1 = unlimited, 0 = disabled
 
 tenant_subscriptions (id UUID PK, tenant_id FK UNIQUE, plan_id FK, status [active/trial/paused/expired/cancelled], starts_at, ends_at, trial_ends_at, assigned_by FK users, notes TEXT, created_at, updated_at)
@@ -103,20 +103,26 @@ contact_notes (id UUID PK, contact_id FK, user_id FK, content TEXT, created_at)
 
 ### WhatsApp
 ```sql
-whatsapp_accounts (id UUID PK, tenant_id FK UNIQUE, waba_id, access_token_encrypted, phone_number_id, display_phone, verified_name, quality_rating, messaging_limit, status [connected/disconnected/error], connected_at, created_at, updated_at)
-whatsapp_templates (id UUID PK, tenant_id FK, wa_template_id, name, language, category [marketing/utility/authentication], status [approved/pending/rejected], header_type, header_content, body TEXT, footer, buttons JSONB, synced_at, created_at)
+whatsapp_accounts (id UUID PK, tenant_id FK, waba_id, access_token_encrypted, phone_number_id UNIQUE, display_phone, verified_name, quality_rating, messaging_limit, label, status [connected/disconnected/error], connected_at, created_at, updated_at)
+-- No UNIQUE on tenant_id: a tenant can have multiple numbers.
+-- phone_number_id is globally unique (Meta's identifier for the number).
+-- label: human-readable name to identify the number (e.g. "Sales", "Support")
+whatsapp_templates (id UUID PK, tenant_id FK, whatsapp_account_id FK, wa_template_id, name, language, category [marketing/utility/authentication], status [approved/pending/rejected], header_type, header_content, body TEXT, footer, buttons JSONB, synced_at, created_at)
+-- Templates are scoped to a whatsapp_account because each WABA has its own template library.
 ```
 
 ### Conversations & Messages (Live Chat)
 ```sql
-conversations (id UUID PK, tenant_id FK, contact_id FK, channel [whatsapp], assigned_to FK users NULL, status [open/pending/resolved/closed], last_message_at, unread_count INT DEFAULT 0, created_at, updated_at)
+conversations (id UUID PK, tenant_id FK, whatsapp_account_id FK, contact_id FK, channel [whatsapp], assigned_to FK users NULL, status [open/pending/resolved/closed], last_message_at, unread_count INT DEFAULT 0, created_at, updated_at)
+-- whatsapp_account_id: which number this conversation arrived on / is replied from.
 messages (id UUID PK, conversation_id FK, sender_type [contact/agent/bot/system], sender_id UUID NULL, type [text/image/video/document/audio/template/location], content TEXT, media_url, media_mime_type, metadata JSONB, wa_message_id, status [pending/sent/delivered/read/failed], error_message, created_at)
 canned_replies (id UUID PK, tenant_id FK, title, shortcode, content TEXT, category, created_by FK, created_at, updated_at)
 ```
 
 ### Campaigns
 ```sql
-campaigns (id UUID PK, tenant_id FK, name, type [template/text/media], status [draft/scheduled/running/paused/completed/failed/cancelled], template_id FK NULL, message_content TEXT, media_url, target_type [all/group/custom], target_group_id FK NULL, scheduled_at, started_at, completed_at, total_recipients INT DEFAULT 0, sent_count INT DEFAULT 0, delivered_count INT DEFAULT 0, read_count INT DEFAULT 0, failed_count INT DEFAULT 0, created_by FK, created_at, updated_at)
+campaigns (id UUID PK, tenant_id FK, whatsapp_account_id FK, name, type [template/text/media], status [draft/scheduled/running/paused/completed/failed/cancelled], template_id FK NULL, message_content TEXT, media_url, target_type [all/group/custom], target_group_id FK NULL, scheduled_at, started_at, completed_at, total_recipients INT DEFAULT 0, sent_count INT DEFAULT 0, delivered_count INT DEFAULT 0, read_count INT DEFAULT 0, failed_count INT DEFAULT 0, created_by FK, created_at, updated_at)
+-- whatsapp_account_id: which number the campaign messages are sent from.
 campaign_recipients (id UUID PK, campaign_id FK, contact_id FK, status [pending/queued/sent/delivered/read/failed], sent_at, delivered_at, read_at, error_message, created_at)
 ```
 
@@ -383,7 +389,8 @@ GET    /api/v1/:tenantSlug/subscription        — View own subscription + usage
   "canned_replies": 100,
   "staff_members": 10,
   "conversations": -1,
-  "bot_flows": 5
+  "bot_flows": 5,
+  "whatsapp_numbers": 3
 }
 ```
 
@@ -525,71 +532,86 @@ CRUD   /api/v1/:tenantSlug/statuses
 
 ### STEP 9: WhatsApp Account Connection
 
-**Goal:** Tenant connects their WABA (WhatsApp Business Account). Store credentials. Webhook receiver. Health check.
+**Goal:** Tenant connects one or more WhatsApp numbers (each is a separate WABA phone number). Store credentials per number. Single shared webhook receiver routes events to the correct account by `phone_number_id`. Tenant admin can label each number (e.g. "Sales", "Support").
 
 **Tasks:**
-1. Create migration: `014_create_whatsapp_accounts.js`
+1. Create migration: `014_create_whatsapp_accounts.js` (no UNIQUE on `tenant_id`; UNIQUE on `phone_number_id`)
 2. Install `crypto` — for encrypting access tokens at rest
-3. Create service: `src/services/whatsapp.service.js` — `connect`, `disconnect`, `getStatus`, `sendTestMessage`
-4. Create webhook handler: `src/webhooks/whatsapp.webhook.js` — receives all WhatsApp events
+3. Create service: `src/services/whatsapp.service.js` — `connect`, `disconnect`, `getStatus`, `list`, `sendTestMessage`
+4. Create webhook handler: `src/webhooks/whatsapp.webhook.js` — receives all WhatsApp events, looks up account by `phone_number_id` to resolve tenant
 5. Create controller and routes
 6. Create migration: `015_create_webhook_logs.js`
 7. Write tests (mock WhatsApp API calls)
 
 **Endpoints:**
 ```
-POST   /api/v1/:tenantSlug/whatsapp/connect          — { wabaId, accessToken } → validate & store
-GET    /api/v1/:tenantSlug/whatsapp/status            — Connection health + phone info
-POST   /api/v1/:tenantSlug/whatsapp/disconnect        — Remove credentials
-POST   /api/v1/:tenantSlug/whatsapp/test-message      — { phone } → send hello_world template
-POST   /api/v1/:tenantSlug/whatsapp/verify-webhook    — Verify webhook is active
+# Per-number management
+GET    /api/v1/:tenantSlug/whatsapp                         — List all connected numbers (id, label, display_phone, status)
+POST   /api/v1/:tenantSlug/whatsapp/connect                 — { wabaId, accessToken, label } → validate & store a new number
+GET    /api/v1/:tenantSlug/whatsapp/:accountId/status        — Health + phone info for one number
+PATCH  /api/v1/:tenantSlug/whatsapp/:accountId              — Update label
+POST   /api/v1/:tenantSlug/whatsapp/:accountId/disconnect    — Remove one number
+POST   /api/v1/:tenantSlug/whatsapp/:accountId/test-message  — { phone } → send hello_world template
 
-# Webhook (public, no auth — verified by signature)
-POST   /webhooks/whatsapp                             — Receives ALL WhatsApp events
-GET    /webhooks/whatsapp                             — Webhook verification (Meta challenge)
+# Webhook (public, no auth — verified by Meta signature)
+POST   /webhooks/whatsapp                                    — Receives ALL WhatsApp events for ALL accounts
+GET    /webhooks/whatsapp                                    — Webhook verification (Meta challenge)
 ```
 
-**Webhook Event Processing:**
+**Webhook Routing:**
 ```
-messages             → Route to conversation/chat + trigger bots
-message.status       → Update message delivery status (sent/delivered/read/failed)
-template.status      → Update template approval status
+Incoming webhook payload contains entry[].changes[].value.metadata.phone_number_id
+  → Look up whatsapp_accounts WHERE phone_number_id = ? → resolves to correct tenant + account
+  → Route event to the right tenant context
+
+Event types:
+  messages        → Create/update conversation scoped to that whatsapp_account_id + trigger bots
+  message.status  → Update message delivery status (sent/delivered/read/failed)
+  template.status → Update template approval status for that account's templates
 ```
 
 **Acceptance Criteria:**
 - [ ] Access token stored encrypted in DB, decrypted only when calling WhatsApp API
-- [ ] Connect validates the token by calling WhatsApp API (get phone numbers)
+- [ ] A tenant can connect multiple numbers (each with a unique `phone_number_id`)
+- [ ] Connecting a number validates the token by calling WhatsApp API (get phone number details)
+- [ ] Attempting to connect an already-connected `phone_number_id` (by any tenant) returns 409
+- [ ] Webhook resolves the correct tenant and account from `phone_number_id` — no cross-tenant leakage
 - [ ] Webhook verifies Meta signature before processing
-- [ ] Webhook logs all received events for debugging
-- [ ] Test message sends the `hello_world` template to the given number
-- [ ] Only one WhatsApp account per tenant
+- [ ] Webhook logs all received events (with resolved `whatsapp_account_id`) for debugging
+- [ ] Test message sends the `hello_world` template via the specified account
+- [ ] Number count enforced by plan limit (`whatsapp_numbers`)
 - [ ] `npm test` passes
 
 ---
 
 ### STEP 10: Template Management
 
-**Goal:** Sync WhatsApp message templates from the API. Read-only listing. Template detail with parameter info.
+**Goal:** Sync WhatsApp message templates from the API per connected number. Templates are scoped to a `whatsapp_account` because each WABA has its own independent template library. Read-only listing. Template detail with parameter info.
 
 **Tasks:**
-1. Create migration: `016_create_whatsapp_templates.js`
-2. Create service: `src/services/templates.service.js` — `syncFromWhatsApp`, `list`, `getById`
+1. Create migration: `016_create_whatsapp_templates.js` (includes `whatsapp_account_id FK`)
+2. Create service: `src/services/templates.service.js` — `syncForAccount`, `syncAll`, `list`, `getById`
 3. Create controller and routes
 4. Write tests
 
 **Endpoints:**
 ```
-GET    /api/v1/:tenantSlug/templates          — List (filterable by category, status, language)
-GET    /api/v1/:tenantSlug/templates/:id      — Detail with parameter info
-POST   /api/v1/:tenantSlug/templates/sync     — Force re-sync from WhatsApp API
+# Scoped to a specific number
+GET    /api/v1/:tenantSlug/whatsapp/:accountId/templates          — List templates for one number
+GET    /api/v1/:tenantSlug/whatsapp/:accountId/templates/:id      — Detail with parameter info
+POST   /api/v1/:tenantSlug/whatsapp/:accountId/templates/sync     — Force re-sync for that number
+
+# Convenience: all templates across all of the tenant's numbers
+GET    /api/v1/:tenantSlug/templates                              — List all templates (includes whatsapp_account info)
 ```
 
 **Acceptance Criteria:**
-- [ ] Sync fetches all templates from WhatsApp API and upserts into DB
+- [ ] Sync fetches templates from WhatsApp API for the specified account and upserts by `wa_template_id`
+- [ ] `syncAll` iterates every connected account for the tenant and syncs each
 - [ ] Templates are read-only in our system (created via Meta Business Manager)
 - [ ] Category filter: `marketing`, `utility`, `authentication`
 - [ ] Status filter: `approved`, `pending`, `rejected`
-- [ ] Webhook status updates (`template.status`) auto-update template status in DB
+- [ ] Webhook `template.status` events update the correct template (matched by `whatsapp_account_id` + `wa_template_id`)
 - [ ] `npm test` passes
 
 ---
@@ -607,24 +629,28 @@ POST   /api/v1/:tenantSlug/templates/sync     — Force re-sync from WhatsApp AP
 
 **Endpoints:**
 ```
-POST   /api/v1/:tenantSlug/messages/send       — { phone, message } → text message
-POST   /api/v1/:tenantSlug/messages/template    — { phone, templateId, parameters[] } → template message
-POST   /api/v1/:tenantSlug/messages/media       — { phone, mediaUrl, caption, mediaType } → media message
+POST   /api/v1/:tenantSlug/messages/send       — { accountId, phone, message } → text message
+POST   /api/v1/:tenantSlug/messages/template    — { accountId, phone, templateId, parameters[] } → template message
+POST   /api/v1/:tenantSlug/messages/media       — { accountId, phone, mediaUrl, caption, mediaType } → media message
 ```
 
 **Key Behavior:**
+- `accountId` specifies which WhatsApp number to send from; must belong to the tenant
 - If `phone` doesn't belong to an existing contact → auto-create contact (type: "lead", source: "whatsapp")
-- Text/media messages: only within 24-hour window (check last inbound message timestamp)
+- Conversation lookup uses `(contact_id, whatsapp_account_id)` — each number maintains its own conversation thread with a contact
+- Text/media messages: only within 24-hour window (check last inbound message timestamp on that account's conversation)
 - Template messages: can be sent anytime
 - Store outbound message in `messages` table linked to conversation
-- Return `{ messageId, contactId, conversationId, status: "sent" }`
+- Return `{ messageId, contactId, conversationId, whatsappAccountId, status: "sent" }`
 
 **Acceptance Criteria:**
+- [ ] `accountId` must belong to the requesting tenant — invalid account returns 403
 - [ ] Sending to unknown phone auto-creates contact
+- [ ] Same contact on two different numbers creates two separate conversations
 - [ ] Text message outside 24-hour window returns 400 with clear error
 - [ ] Template message works anytime
 - [ ] Media message validates supported types (image, video, document, audio)
-- [ ] Response includes IDs for contact, conversation, and message
+- [ ] Response includes IDs for contact, conversation, account, and message
 - [ ] `npm test` passes
 
 ---
@@ -645,12 +671,12 @@ POST   /api/v1/:tenantSlug/messages/media       — { phone, mediaUrl, caption, 
 **Endpoints:**
 ```
 # Conversations
-GET    /api/v1/:tenantSlug/conversations                  — List (filterable: status, assigned_to)
-GET    /api/v1/:tenantSlug/conversations/:id              — Detail with contact info
+GET    /api/v1/:tenantSlug/conversations                  — List all conversations across ALL numbers (filterable: status, assigned_to, account_id)
+GET    /api/v1/:tenantSlug/conversations/:id              — Detail with contact info + which number it came through
 PATCH  /api/v1/:tenantSlug/conversations/:id/assign       — { userId } → assign agent
 PATCH  /api/v1/:tenantSlug/conversations/:id/status       — { status } → open/resolved/closed
 GET    /api/v1/:tenantSlug/conversations/:id/messages     — Message history (paginated, oldest first)
-POST   /api/v1/:tenantSlug/conversations/:id/messages     — Send message in conversation (text/media/template)
+POST   /api/v1/:tenantSlug/conversations/:id/messages     — Send message in conversation (reply uses the conversation's whatsapp_account)
 
 # Canned Replies
 CRUD   /api/v1/:tenantSlug/canned-replies
@@ -670,7 +696,9 @@ conversation:typing          — Typing indicator
 
 **Acceptance Criteria:**
 - [ ] Incoming WhatsApp messages create/update conversations and emit Socket events
-- [ ] Agent can send messages within a conversation (calls messaging service)
+- [ ] Agent can send messages within a conversation; reply is sent via the same number the conversation arrived on (`whatsapp_account_id` on the conversation)
+- [ ] Conversations list defaults to all numbers; supports `?account_id=` to filter to one number
+- [ ] Conversation detail includes `whatsappAccount: { id, label, displayPhone }` so the agent knows which line is active
 - [ ] Conversations sorted by `last_message_at` descending
 - [ ] Agent assignment emits real-time event
 - [ ] Canned reply count enforced by plan limit
@@ -696,9 +724,9 @@ conversation:typing          — Typing indicator
 
 **Endpoints:**
 ```
-POST   /api/v1/:tenantSlug/campaigns                — Create (enforces plan limit)
-GET    /api/v1/:tenantSlug/campaigns                — List (filterable by status)
-GET    /api/v1/:tenantSlug/campaigns/:id            — Detail + live stats
+POST   /api/v1/:tenantSlug/campaigns                — Create (enforces plan limit); body includes { accountId, ... }
+GET    /api/v1/:tenantSlug/campaigns                — List (filterable by status, account_id)
+GET    /api/v1/:tenantSlug/campaigns/:id            — Detail + live stats (includes which number was used)
 PUT    /api/v1/:tenantSlug/campaigns/:id            — Update (only draft)
 POST   /api/v1/:tenantSlug/campaigns/:id/start      — Start or schedule
 POST   /api/v1/:tenantSlug/campaigns/:id/pause      — Pause running campaign
@@ -717,9 +745,10 @@ Campaign starts →
     5. Update campaign status: running
 
   MessageSender (per recipient):
-    1. Call WhatsApp API (text/template/media based on campaign type)
-    2. Update campaign_recipient status: sent/failed
-    3. Increment campaign sent_count/failed_count
+    1. Load campaign's whatsapp_account_id → decrypt access token for that account
+    2. Call WhatsApp API (text/template/media based on campaign type)
+    3. Update campaign_recipient status: sent/failed
+    4. Increment campaign sent_count/failed_count
 
   Webhook delivery updates →
     Update campaign_recipient: delivered/read
